@@ -1,0 +1,10 @@
+[
+  {
+    "question": "What is the main purpose of the document?",
+    "ground_truth": "Write the expected answer for the PDF you are evaluating."
+  },
+  {
+    "question": "List two important facts stated in the document.",
+    "ground_truth": "Write two verifiable facts from the PDF."
+  }
+]
