@@ -1,26 +1,17 @@
-"""
-Stage 4a: Re-ranking
-------------------------------------------------
-Takes the candidate chunks from hybrid retrieval and re-scores them
-using a cross-encoder model, which evaluates (query, chunk) pairs
-together for much more precise relevance than embedding similarity alone.
-"""
+"""Lazy cross-encoder re-ranking with an optional lightweight fallback."""
+from __future__ import annotations
 
-from sentence_transformers import CrossEncoder
 from langchain_core.documents import Document
 
-# Loaded once and reused (loading the model is the slow part, ~few seconds)
 _cross_encoder = None
 
 
-def get_cross_encoder() -> CrossEncoder:
+def get_cross_encoder():
     global _cross_encoder
     if _cross_encoder is None:
-        print("Loading cross-encoder re-ranking model (first time only)...")
-        # ms-marco-MiniLM-L6-v2 is much smaller than bge-reranker-base
-        # (~90MB vs ~1.1GB), so it needs far less RAM/page-file space to load,
-        # while still being a strong, widely-used general-purpose re-ranker.
-        _cross_encoder = CrossEncoder("cross-encoder/ms-marco-MiniLM-L6-v2")
+        from sentence_transformers import CrossEncoder
+        model_name = __import__("os").getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+        _cross_encoder = CrossEncoder(model_name)
     return _cross_encoder
 
 
@@ -28,57 +19,23 @@ def rerank_documents(
     query: str,
     documents: list[Document],
     top_n: int = 4,
+    *,
+    strict: bool = False,
 ) -> list[Document]:
-    """
-    Re-scores retrieved documents against the query using a cross-encoder,
-    then returns only the top_n most relevant ones.
-
-    Why this works better than trusting retrieval order alone:
-    Embedding-based retrieval scores query and document independently,
-    then compares vectors. A cross-encoder feeds the query and document
-    text TOGETHER into the model, letting it directly judge "does this
-    chunk actually answer this question?" — much more accurate, but slower,
-    which is why we only run it on the small candidate set from retrieval,
-    not the entire document collection.
-    """
     if not documents:
         return []
-
-    cross_encoder = get_cross_encoder()
-
-    # Build (query, chunk_text) pairs for scoring
-    pairs = [(query, doc.page_content) for doc in documents]
-    scores = cross_encoder.predict(pairs)
-
-    # Pair each document with its score, sort descending, take top_n
-    scored_docs = list(zip(documents, scores))
-    scored_docs.sort(key=lambda x: x[1], reverse=True)
-
-    top_docs = [doc for doc, score in scored_docs[:top_n]]
-
-    print(f"Re-ranked {len(documents)} candidates -> kept top {len(top_docs)}.")
-    for doc, score in scored_docs[:top_n]:
-        print(f"  score={score:.3f} | {doc.metadata.get('source')} p.{doc.metadata.get('page')}")
-
-    return top_docs
-
-
-if __name__ == "__main__":
-    # Quick manual test — requires retrieval.py to be working first
-    from ingest import ingest_pdfs
-    from retrieval import build_vector_store, build_hybrid_retriever
-
-    chunks = ingest_pdfs(data_folder="../data")
-    vector_store = build_vector_store(chunks)
-    hybrid_retriever = build_hybrid_retriever(chunks, vector_store)
-
-    query = "What is this document about?"
-    candidates = hybrid_retriever.invoke(query)
-    print(f"\nRetrieved {len(candidates)} candidates before re-ranking.\n")
-
-    top_docs = rerank_documents(query, candidates, top_n=4)
-
-    print("\n--- Final re-ranked chunks ---")
-    for doc in top_docs:
-        print(f"\nSource: {doc.metadata.get('source')} | Page: {doc.metadata.get('page')}")
-        print(doc.page_content[:200])
+    try:
+        model = get_cross_encoder()
+        scores = model.predict([(query, doc.page_content) for doc in documents])
+        ranked = sorted(zip(documents, scores), key=lambda pair: float(pair[1]), reverse=True)
+        result = []
+        for doc, score in ranked[:top_n]:
+            copied = Document(page_content=doc.page_content, metadata=dict(doc.metadata))
+            copied.metadata["rerank_score"] = float(score)
+            result.append(copied)
+        return result
+    except Exception:
+        if strict:
+            raise
+        # Retrieval remains usable if the optional transformer model cannot load.
+        return documents[:top_n]
