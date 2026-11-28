@@ -10,7 +10,10 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-from rerank import rerank_documents
+try:
+    from .rerank import rerank_documents
+except ImportError:  # Supports running app.py directly via Streamlit.
+    from rerank import rerank_documents
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -60,7 +63,7 @@ class ConversationalRAGChain:
         question = question.strip()
         if not question:
             raise ValueError("Question cannot be empty.")
-        standalone = self.condense_chain.invoke({"chat_history": self.chat_history, "question": question}) if self.chat_history else question
+        standalone = self.condense_chain.invoke({"chat_history": self.chat_history[-8:], "question": question}) if self.chat_history else question
         candidates = self.retriever.invoke(standalone)
         docs = rerank_documents(standalone, candidates, top_n=self.rerank_top_n)
         if not docs:
@@ -72,17 +75,11 @@ class ConversationalRAGChain:
                 "question": question,
             })
         self.chat_history.extend([HumanMessage(content=question), AIMessage(content=answer)])
-        sources = []
-        seen = set()
+        sources, seen = [], set()
         for doc in docs:
             key = (doc.metadata.get("source"), doc.metadata.get("page"))
             if key not in seen:
-                sources.append({
-                    "source": key[0],
-                    "page": key[1],
-                    "score": doc.metadata.get("rerank_score"),
-                    "chunk_id": doc.metadata.get("chunk_id"),
-                })
+                sources.append({"source": key[0], "page": key[1], "score": doc.metadata.get("rerank_score"), "chunk_id": doc.metadata.get("chunk_id")})
                 seen.add(key)
         return {"answer": answer, "sources": sources, "retrieved_documents": docs}
 
