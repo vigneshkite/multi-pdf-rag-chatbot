@@ -1,162 +1,133 @@
-"""
-Stage 5: Streamlit App
-------------------------------------------------
-The user-facing web app. Lets users upload multiple PDFs, builds the
-advanced RAG pipeline (hybrid retrieval + re-ranking), and provides
-a conversational chat interface with source citations.
+"""Streamlit front end for the multi-format conversational RAG application."""
+from __future__ import annotations
 
-Run with: streamlit run app.py
-"""
-
+import hashlib
 import os
-import streamlit as st
+from pathlib import Path
 
-from ingest import ingest_pdfs
+import streamlit as st
+from dotenv import load_dotenv
+
+from ingest import ingest_documents, SUPPORTED_EXTENSIONS
 from retrieval import build_vector_store, build_hybrid_retriever
 from rag_chain import ConversationalRAGChain
 
-DATA_DIR = "../data"
-CHROMA_DIR = "../chroma_db"
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+STORE_ROOT = ROOT / "chroma_db"
+load_dotenv(ROOT / ".env")
 
-st.set_page_config(page_title="Multi-PDF RAG Chatbot", page_icon="📚", layout="wide")
-
-
-def init_session_state():
-    """Sets up persistent state across Streamlit reruns."""
-    if "rag_chain" not in st.session_state:
-        st.session_state.rag_chain = None
-    if "messages" not in st.session_state:
-        st.session_state.messages = []  # for displaying chat in the UI
-    if "processed_files" not in st.session_state:
-        st.session_state.processed_files = []
+st.set_page_config(page_title="Document Intelligence | RAG", page_icon="📚", layout="wide")
 
 
-def save_uploaded_files(uploaded_files) -> list[str]:
-    """Saves uploaded PDFs to the data folder, returns list of filenames saved."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    saved_names = []
-    for uploaded_file in uploaded_files:
-        filepath = os.path.join(DATA_DIR, uploaded_file.name)
-        with open(filepath, "wb") as f:
-            f.write(uploaded_file.getbuffer())
-        saved_names.append(uploaded_file.name)
-    return saved_names
+def init_state():
+    defaults = {"rag_chain": None, "messages": [], "processed_files": [], "corpus_id": None}
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def save_uploads(files):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for uploaded in files:
+        suffix = Path(uploaded.name).suffix.lower()
+        if suffix not in SUPPORTED_EXTENSIONS:
+            raise ValueError(f"Unsupported file type: {suffix}")
+        # Keep user-provided display name in metadata, but avoid path traversal.
+        safe_name = Path(uploaded.name).name
+        target = DATA_DIR / safe_name
+        target.write_bytes(uploaded.getvalue())
+        saved.append(safe_name)
+    return saved
 
 
 def build_pipeline():
-    """
-    Runs the full pipeline: ingest -> embed -> hybrid retriever -> RAG chain.
-    Called only when PDFs are newly uploaded/changed, not on every interaction.
-    """
-    with st.spinner("Reading and chunking PDFs..."):
-        chunks = ingest_pdfs(data_folder=DATA_DIR)
-
-    with st.spinner("Embedding chunks with Gemini (this may take a moment)..."):
-        # Use a fresh, uniquely-named directory for each build instead of
-        # deleting the old one. On Windows, the previous Chroma SQLite file
-        # can stay locked by the OS/another process briefly after use, which
-        # makes shutil.rmtree() fail with PermissionError. Using a new folder
-        # each time sidesteps that entirely — old folders are harmless and
-        # can be cleaned up later if disk space matters.
-        import time
-        unique_chroma_dir = f"{CHROMA_DIR}_{int(time.time())}"
-        vector_store = build_vector_store(chunks, persist_directory=unique_chroma_dir)
-
-    with st.spinner("Setting up hybrid retrieval..."):
-        hybrid_retriever = build_hybrid_retriever(chunks, vector_store)
-
-    rag_chain = ConversationalRAGChain(hybrid_retriever)
-    return rag_chain
+    chunks = ingest_documents(DATA_DIR)
+    digest = hashlib.sha256("".join(sorted(d.metadata.get("content_hash", "") for d in chunks)).encode()).hexdigest()[:16]
+    store_dir = STORE_ROOT / digest
+    if store_dir.exists():
+        from retrieval import load_existing_vector_store
+        vector_store = load_existing_vector_store(store_dir)
+    else:
+        vector_store = build_vector_store(chunks, persist_directory=store_dir)
+    retriever = build_hybrid_retriever(chunks, vector_store, k=8, use_mmr=True)
+    return ConversationalRAGChain(retriever), digest, chunks
 
 
 def main():
-    init_session_state()
+    init_state()
+    st.title("📚 Document Intelligence")
+    st.caption("Multi-format RAG · Hybrid search · MMR · Cross-encoder re-ranking · Grounded citations")
 
-    st.title("📚 Multi-PDF RAG Chatbot")
-    st.caption("Powered by Gemini + LangChain — hybrid retrieval, re-ranking, source citations")
-
-    # ---------------- Sidebar: PDF upload ----------------
     with st.sidebar:
-        st.header("Upload PDFs")
-        uploaded_files = st.file_uploader(
-            "Upload one or more PDF files",
-            type=["pdf"],
+        st.header("Knowledge base")
+        uploads = st.file_uploader(
+            "Add documents",
+            type=["pdf", "docx", "txt"],
             accept_multiple_files=True,
+            help="PDF, Word and plain-text documents are supported.",
         )
-
-        process_clicked = st.button("Process PDFs", type="primary", use_container_width=True)
-
-        if process_clicked:
-            if not uploaded_files:
-                st.warning("Please upload at least one PDF first.")
+        if st.button("Build / refresh knowledge base", type="primary", use_container_width=True):
+            if not uploads:
+                st.warning("Choose at least one document first.")
             else:
-                saved_names = save_uploaded_files(uploaded_files)
-                st.session_state.rag_chain = build_pipeline()
-                st.session_state.processed_files = saved_names
-                st.session_state.messages = []  # reset chat on new PDF set
-                st.success(f"Processed {len(saved_names)} file(s): {', '.join(saved_names)}")
+                try:
+                    with st.spinner("Saving documents and building the retrieval index…"):
+                        names = save_uploads(uploads)
+                        chain, corpus_id, chunks = build_pipeline()
+                    st.session_state.rag_chain = chain
+                    st.session_state.processed_files = names
+                    st.session_state.corpus_id = corpus_id
+                    st.session_state.messages = []
+                    st.success(f"Indexed {len(names)} file(s) into {len(chunks)} chunks.")
+                except Exception as exc:
+                    st.error(f"Could not build the knowledge base: {exc}")
 
         if st.session_state.processed_files:
             st.divider()
-            st.subheader("Active documents")
+            st.subheader("Indexed documents")
             for name in st.session_state.processed_files:
-                st.text(f"📄 {name}")
-
-            if st.button("Clear chat history", use_container_width=True):
+                st.caption(f"📄 {name}")
+            st.caption(f"Corpus ID: {st.session_state.corpus_id}")
+            if st.button("Clear conversation", use_container_width=True):
                 st.session_state.messages = []
-                if st.session_state.rag_chain:
-                    st.session_state.rag_chain.reset_memory()
+                st.session_state.rag_chain.reset_memory()
                 st.rerun()
 
-    # ---------------- Main: Chat interface ----------------
     if st.session_state.rag_chain is None:
-        st.info("👈 Upload PDFs and click 'Process PDFs' to get started.")
+        st.info("Upload documents in the sidebar, then build your knowledge base to start chatting.")
+        with st.expander("What this app supports"):
+            st.markdown("- PDF, DOCX and TXT ingestion\n- Page/file-level source metadata\n- Semantic + BM25 hybrid retrieval with reciprocal-rank fusion\n- MMR diversity and cross-encoder re-ranking\n- Follow-up question rewriting and source-grounded answers")
         return
 
-    # Display existing chat history
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if msg["role"] == "assistant" and msg.get("sources"):
-                with st.expander("📖 Sources"):
-                    for source, page in msg["sources"]:
-                        st.text(f"{source} — page {page}")
+            if msg.get("sources"):
+                with st.expander("Sources and retrieval details"):
+                    st.dataframe(msg["sources"], use_container_width=True, hide_index=True)
 
-    # Chat input
-    user_question = st.chat_input("Ask a question about your PDFs...")
-
-    if user_question:
-        # Show user message immediately
-        st.session_state.messages.append({"role": "user", "content": user_question})
+    question = st.chat_input("Ask something about your documents…")
+    if question:
+        st.session_state.messages.append({"role": "user", "content": question})
         with st.chat_message("user"):
-            st.markdown(user_question)
-
-        # Generate and show assistant response
+            st.markdown(question)
         with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
+            with st.spinner("Searching documents and generating a grounded answer…"):
                 try:
-                    result = st.session_state.rag_chain.ask(user_question)
+                    result = st.session_state.rag_chain.ask(question)
                     st.markdown(result["answer"])
                     if result["sources"]:
-                        with st.expander("📖 Sources"):
-                            for source, page in result["sources"]:
-                                st.text(f"{source} — page {page}")
+                        with st.expander("Sources and retrieval details"):
+                            st.dataframe(result["sources"], use_container_width=True, hide_index=True)
                     st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": result["answer"],
-                        "sources": result["sources"],
+                        "role": "assistant", "content": result["answer"], "sources": result["sources"]
                     })
-                except Exception as e:
-                    # A flaky Gemini API call shouldn't break the whole chat session.
-                    error_msg = (
-                        "Sorry, that request hit a temporary issue with the Gemini API. "
-                        "Please try asking again."
-                    )
-                    st.error(error_msg)
+                except Exception as exc:
+                    st.error(f"Request failed: {exc}")
                     st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": error_msg,
-                        "sources": [],
+                        "role": "assistant", "content": f"Request failed: {exc}", "sources": []
                     })
 
 
