@@ -8,9 +8,17 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from ingest import ingest_documents, SUPPORTED_EXTENSIONS
-from retrieval import build_vector_store, build_hybrid_retriever
-from rag_chain import ConversationalRAGChain
+try:
+    from .ingest import ingest_documents, SUPPORTED_EXTENSIONS
+    from .retrieval import build_vector_store, build_hybrid_retriever
+    from .rag_chain import ConversationalRAGChain
+except ImportError:
+    from ingest import ingest_documents, SUPPORTED_EXTENSIONS
+    from retrieval import build_vector_store, build_hybrid_retriever
+    from rag_chain import ConversationalRAGChain
+
+ROOT = Path(__file__).resolve().parent.parent
+API_STORE = ROOT / "chroma_db_api"
 
 app = FastAPI(title="Multi-PDF RAG API", version="2.0.0", description="Document-grounded question answering API")
 _chain: ConversationalRAGChain | None = None
@@ -33,6 +41,8 @@ def health():
 @app.post("/documents")
 async def upload_documents(files: list[UploadFile] = File(...)):
     global _chain
+    if not files:
+        raise HTTPException(400, "Upload at least one document.")
     with tempfile.TemporaryDirectory(prefix="rag_upload_") as temp_dir:
         root = Path(temp_dir)
         for file in files:
@@ -45,7 +55,8 @@ async def upload_documents(files: list[UploadFile] = File(...)):
             (root / Path(file.filename or "document").name).write_bytes(content)
         try:
             chunks = ingest_documents(root)
-            store = build_vector_store(chunks, persist_directory=root / "chroma")
+            API_STORE.mkdir(parents=True, exist_ok=True)
+            store = build_vector_store(chunks, persist_directory=API_STORE / "active")
             _chain = ConversationalRAGChain(build_hybrid_retriever(chunks, store))
         except Exception as exc:
             raise HTTPException(422, str(exc)) from exc
